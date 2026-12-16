@@ -5,8 +5,9 @@
 import axios from 'axios';
 import { defineComponent, h, onMounted, watch } from 'vue';
 import { RouterLink } from 'vue-router';
-import { reactive } from 'vue';
 import { clientToastError } from '@/lib/clientToast';
+import { reactive, toRaw } from 'vue';
+
 
 export { usePage } from './useSpaPage';
 
@@ -407,16 +408,35 @@ export function useForm(initial) {
         data.clearErrors();
         let payload = {};
         for (const k of Object.keys(snapshot)) {
-            payload[k] = data[k];
+            payload[k] = toRaw(data[k]);
         }
         if (transformFn) {
             payload = transformFn({ ...payload }) ?? payload;
             transformFn = null;
         }
+
+        const isMultipart =
+            method !== 'delete' &&
+            Object.values(payload).some(
+                (v) =>
+                    (typeof File !== 'undefined' && v instanceof File) ||
+                    (typeof Blob !== 'undefined' && v instanceof Blob),
+            );
+
+        let body = payload;
+        if (isMultipart) {
+            body = new FormData();
+            for (const [k, v] of Object.entries(payload)) {
+                if (v !== undefined && v !== null) {
+                    body.append(k, v);
+                }
+            }
+        }
+
         const req =
             method === 'delete'
                 ? axios.delete(url, { headers: jsonMutationHeaders() })
-                : axios[method](url, payload, { headers: jsonMutationHeaders() });
+                : axios[method](url, body, { headers: jsonMutationHeaders(isMultipart) });
         return req
             .then((res) => {
                 if (res.data?.redirect) {
@@ -446,6 +466,7 @@ export function useForm(initial) {
                 opts.onFinish?.();
             });
     }
+
 
     return data;
 }

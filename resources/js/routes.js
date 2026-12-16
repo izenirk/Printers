@@ -39,6 +39,7 @@ export const r = {
         store: '/applications',
         show: (id) => `/applications/${id}`,
         update: (id) => `/applications/${id}`,
+        file: (id) => `/applications/${id}/file`,
     },
     monitoring: {
         index: '/monitoring',

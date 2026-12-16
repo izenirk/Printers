@@ -8,25 +8,22 @@ use App\Models\Device;
 use App\Models\Supply;
 use App\Models\TransferOperation;
 use App\Models\User;
-use App\Services\ExternalMonitoring\ExternalRequestDetailsFetcher;
-use App\Services\ExternalMonitoring\ExternalRequestStatusNotifier;
-use App\Support\ExternalRequestPersonLabel;
 use App\Support\FilterProps;
 use App\Support\PaginationPerPage;
 use App\Support\SpaPage;
 use App\Support\SupplyBucketBalances;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
+use Illuminate\Support\Facades\Storage;
 
 /** Заявки: список, детали, смена статуса, связь с внешним мониторингом и уведомлениями. */
 class ApplicationController extends Controller
 {
-    public function index(Request $request, ExternalRequestDetailsFetcher $detailsFetcher)
+    public function index(Request $request)
     {
         Log::info('applications.index request', [
             'method' => $request->method(),
@@ -53,22 +50,13 @@ class ApplicationController extends Controller
             $query->where('id_users', (int) $request->input('filter_executor_id'));
         }
 
-        $externalDetailsByRequestId = $this->loadExternalDetailsByRequestId($detailsFetcher);
-
         if ($request->filled('filter_initiator')) {
-            $this->applyInitiatorFilter(
-                $query,
-                $request->string('filter_initiator')->toString(),
-                $externalDetailsByRequestId,
-            );
+            $query->where('applications.external_initiator_name', trim($request->string('filter_initiator')->toString()));
         }
         if ($request->filled('filter_cabinet_id')) {
-            $this->applyCabinetFilter(
-                $query,
-                (int) $request->input('filter_cabinet_id'),
-                $externalDetailsByRequestId,
-            );
+            $this->applyCabinetFilter($query, (int) $request->input('filter_cabinet_id'));
         }
+
         $perPage = PaginationPerPage::resolve($request, 10);
         $applications = $query
             ->orderByDesc(DB::raw('DATE(COALESCE(display_date, created_at))'))
@@ -76,35 +64,23 @@ class ApplicationController extends Controller
             ->paginate($perPage)
             ->withQueryString();
 
-        $applications = $applications->through(function (Application $a) use ($externalDetailsByRequestId) {
-            $fallbackName = 'Внешняя заявка #'.($a->external_id ?: $a->id);
-            $name = $fallbackName;
-            $cabinet = $a->device?->cabinet?->name ?? '—';
+        $applications = $applications->through(function (Application $a) {
+            $snapshot = is_array($a->external_inbound_snapshot) ? $a->external_inbound_snapshot : null;
+            $title = $this->normalizeToString($snapshot['request_layout']['title'] ?? $snapshot['request_layout_title'] ?? null);
+            $name = $title !== '' ? mb_substr($title, 0, 50) : ('Заявка #'.$a->id);
 
-            if ($a->external_source === 'external_requests' && is_numeric($a->external_id)) {
-                $externalDetails = $externalDetailsByRequestId[(int) $a->external_id] ?? null;
-                if (is_array($externalDetails)) {
-                    try {
-                        $name = $this->buildExternalNameFromDetails($externalDetails, (int) $a->external_id) ?: $fallbackName;
-                        $cabinetNames = $this->extractCabinetNamesFromExternalDetails($externalDetails);
-                        if ($cabinetNames !== []) {
-                            $cabinet = implode(', ', $cabinetNames);
-                        }
-                    } catch (\Throwable) {
-                        $name = $fallbackName;
-                    }
+            $cabinet = $a->device?->cabinet?->name ?? '—';
+            if ($cabinet === '—' && $snapshot !== null) {
+                $cabinetNames = $this->extractCabinetNamesFromExternalDetails($snapshot);
+                if ($cabinetNames !== []) {
+                    $cabinet = implode(', ', $cabinetNames);
                 }
             }
-
-            $externalDetails = ($a->external_source === 'external_requests' && is_numeric($a->external_id))
-                ? ($externalDetailsByRequestId[(int) $a->external_id] ?? null)
-                : null;
-
             return [
                 'id' => $a->id,
-                'date' => $this->resolveApplicationDisplayDate($a, $externalDetails),
+                'date' => $this->resolveApplicationDisplayDate($a, $snapshot),
                 'name' => $name,
-                'initiator' => $this->resolveInitiatorLabel($a, $externalDetails),
+                'initiator' => trim((string) ($a->external_initiator_name ?? '')) ?: '—',
                 'executor' => in_array((string) $a->status, [...Application::ACTIVE_WORK_STATUSES, 'completed'], true)
                     ? ($a->user?->full_name ?? '—')
                     : '—',
@@ -113,7 +89,6 @@ class ApplicationController extends Controller
                 'status_label' => $a->statusLabel(),
             ];
         });
-
         $executorOptions = User::query()
             ->whereIn('id', function ($sub) {
                 $sub->from('applications')
@@ -130,7 +105,15 @@ class ApplicationController extends Controller
             ])
             ->values();
 
-        $initiatorOptions = $this->buildInitiatorOptions($externalDetailsByRequestId);
+        $initiatorOptions = Application::query()
+            ->whereNotNull('external_initiator_name')
+            ->where('external_initiator_name', '!=', '')
+            ->distinct()
+            ->orderBy('external_initiator_name')
+            ->pluck('external_initiator_name')
+            ->map(fn (string $label) => ['value' => $label, 'label' => $label])
+            ->values()
+            ->all();
 
         $cabinetOptions = Cabinet::query()
             ->orderBy('name')
@@ -146,11 +129,6 @@ class ApplicationController extends Controller
             'executorOptions' => $executorOptions,
             'initiatorOptions' => $initiatorOptions,
             'cabinetOptions' => $cabinetOptions,
-            'integration' => [
-                'inbound_requests_endpoint' => url('/api/integrations/external-requests'),
-                'inbound_status_endpoint' => url('/api/integrations/external-requests/status'),
-                'outbound_status_endpoint' => config('monitoring_requests.outgoing_status_url') ?: null,
-            ],
             'filters' => FilterProps::strings($request, [
                 'filter_status',
                 'filter_executor_id',
@@ -212,27 +190,28 @@ class ApplicationController extends Controller
         $data = $request->validate([
             'work_type' => ['required', 'string', 'max:100'],
             'description' => ['required', 'string', 'max:2000'],
+            'initiator_name' => ['required', 'string', 'max:255'],
             'id_cabinet' => ['nullable', 'integer', 'exists:cabinets,id'],
             'id_devices' => ['nullable', 'integer', 'exists:devices,id'],
             'id_users' => ['nullable', 'integer', 'exists:users,id'],
             'date' => ['required', 'date'],
+            'file' => ['nullable', 'file', 'mimes:pdf,doc,docx,xls,xlsx,csv,jpg,jpeg,png', 'max:10240'],
         ], [
             'work_type.required' => 'Выберите или укажите тип работ.',
             'description.required' => 'Заполните описание заявки.',
+            'initiator_name.required' => 'Укажите инициатора заявки.',
             'date.required' => 'Укажите дату заявки.',
         ]);
 
-        $currentUser = $request->user();
         $device = ! empty($data['id_devices']) ? Device::with('cabinet')->find((int) $data['id_devices']) : null;
         $cabinet = ! empty($data['id_cabinet'])
             ? Cabinet::find((int) $data['id_cabinet'])
             : $device?->cabinet;
 
+        $initiator = trim($data['initiator_name']);
+
         $snapshot = [
-            'creator' => [
-                'fio' => $currentUser->full_name,
-                'login' => $currentUser->login,
-            ],
+            'creator' => ['fio' => $initiator],
             'request_layout_title' => trim($data['work_type']),
             'request_layout' => [
                 'title' => trim($data['work_type']),
@@ -243,6 +222,14 @@ class ApplicationController extends Controller
             ],
         ];
 
+        $filePath = null;
+        $fileName = null;
+        if ($request->hasFile('file')) {
+            $uploaded = $request->file('file');
+            $filePath = $uploaded->store('application_files', 'local');
+            $fileName = $uploaded->getClientOriginalName();
+        }
+
         $application = Application::create([
             'status' => ! empty($data['id_users']) ? 'at_work' : 'new',
             'id_devices' => $data['id_devices'] ?: null,
@@ -250,8 +237,10 @@ class ApplicationController extends Controller
             'display_date' => $data['date'],
             'external_source' => null,
             'external_id' => null,
-            'external_initiator_name' => trim("{$currentUser->full_name} ({$currentUser->login})"),
+            'external_initiator_name' => $initiator,
             'external_inbound_snapshot' => $snapshot,
+            'file_path' => $filePath,
+            'file_name' => $fileName,
         ]);
 
         return redirect()
@@ -260,54 +249,15 @@ class ApplicationController extends Controller
             ->setStatusCode(303);
     }
 
-    /**
-     * @return array<int, array<string, mixed>|null>
-     */
-    private function loadExternalDetailsByRequestId(ExternalRequestDetailsFetcher $detailsFetcher): array
+    public function downloadFile(Application $application)
     {
-        $externalIds = Application::query()
-            ->where('external_source', 'external_requests')
-            ->whereNotNull('external_id')
-            ->distinct()
-            ->pluck('external_id')
-            ->map(fn ($id) => (int) $id)
-            ->filter(fn (int $id) => $id > 0)
-            ->values()
-            ->all();
-
-        if ($externalIds === []) {
-            return [];
+        if (! $application->file_path || ! Storage::disk('local')->exists($application->file_path)) {
+            abort(404);
         }
 
-        return $detailsFetcher->fetchManyByIds($externalIds);
-    }
-
-    /**
-     * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId
-     * @return list<array{value: string, label: string}>
-     */
-    private function buildInitiatorOptions(array $externalDetailsByRequestId): array
-    {
-        $applications = Application::query()
-            ->select(['id', 'external_source', 'external_id', 'external_initiator_name'])
-            ->orderBy('id')
-            ->get();
-
-        $labels = [];
-        foreach ($applications as $application) {
-            $externalDetails = $this->externalDetailsForApplication($application, $externalDetailsByRequestId);
-            $label = $this->resolveInitiatorLabel($application, $externalDetails);
-            if ($label !== '—') {
-                $labels[$label] = $label;
-            }
-        }
-
-        $options = array_keys($labels);
-        sort($options, SORT_FLAG_CASE | SORT_NATURAL);
-
-        return array_map(
-            fn (string $label) => ['value' => $label, 'label' => $label],
-            $options,
+        return Storage::disk('local')->download(
+            $application->file_path,
+            $application->file_name ?: basename($application->file_path)
         );
     }
 
@@ -315,44 +265,7 @@ class ApplicationController extends Controller
      * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId
      * @param  \Illuminate\Database\Eloquent\Builder<Application>  $query
      */
-    private function applyInitiatorFilter($query, string $label, array $externalDetailsByRequestId): void
-    {
-        $matchingIds = $this->resolveApplicationIdsByInitiatorLabel($label, $externalDetailsByRequestId);
-        $query->whereIn('applications.id', $matchingIds !== [] ? $matchingIds : [-1]);
-    }
-
-    /**
-     * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId
-     * @return list<int>
-     */
-    private function resolveApplicationIdsByInitiatorLabel(string $label, array $externalDetailsByRequestId): array
-    {
-        $needle = trim($label);
-        if ($needle === '') {
-            return [];
-        }
-
-        $applications = Application::query()
-            ->select(['id', 'external_source', 'external_id', 'external_initiator_name'])
-            ->orderBy('id')
-            ->get();
-
-        $ids = [];
-        foreach ($applications as $application) {
-            $externalDetails = $this->externalDetailsForApplication($application, $externalDetailsByRequestId);
-            if ($this->resolveInitiatorLabel($application, $externalDetails) === $needle) {
-                $ids[] = (int) $application->id;
-            }
-        }
-
-        return $ids;
-    }
-
-    /**
-     * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId
-     * @param  \Illuminate\Database\Eloquent\Builder<Application>  $query
-     */
-    private function applyCabinetFilter($query, int $cabinetId, array $externalDetailsByRequestId): void
+    private function applyCabinetFilter($query, int $cabinetId): void
     {
         $cabinetName = Cabinet::query()->whereKey($cabinetId)->value('name');
         $cabinetName = is_string($cabinetName) ? trim($cabinetName) : '';
@@ -362,7 +275,7 @@ class ApplicationController extends Controller
             return;
         }
 
-        $matchingIds = $this->resolveApplicationIdsByCabinet($cabinetId, $cabinetName, $externalDetailsByRequestId);
+        $matchingIds = $this->resolveApplicationIdsByCabinet($cabinetId, $cabinetName);
         $query->whereIn('applications.id', $matchingIds !== [] ? $matchingIds : [-1]);
     }
 
@@ -370,7 +283,7 @@ class ApplicationController extends Controller
      * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId
      * @return list<int>
      */
-    private function resolveApplicationIdsByCabinet(int $cabinetId, string $cabinetName, array $externalDetailsByRequestId): array
+    private function resolveApplicationIdsByCabinet(int $cabinetId, string $cabinetName): array
     {
         $applications = Application::query()
             ->with(['device.cabinet'])
@@ -379,7 +292,7 @@ class ApplicationController extends Controller
 
         $ids = [];
         foreach ($applications as $application) {
-            if ($this->applicationMatchesCabinet($application, $cabinetId, $cabinetName, $externalDetailsByRequestId)) {
+            if ($this->applicationMatchesCabinet($application, $cabinetId, $cabinetName)) {
                 $ids[] = (int) $application->id;
             }
         }
@@ -394,23 +307,15 @@ class ApplicationController extends Controller
         Application $application,
         int $cabinetId,
         string $cabinetName,
-        array $externalDetailsByRequestId,
     ): bool {
         if ((int) ($application->device?->id_cabinet ?? 0) === $cabinetId) {
             return true;
         }
 
-        $externalDetails = $this->externalDetailsForApplication($application, $externalDetailsByRequestId);
-        $cabinetNames = is_array($externalDetails)
-            ? $this->extractCabinetNamesFromExternalDetails($externalDetails)
+        $snapshot = $application->external_inbound_snapshot;
+        $cabinetNames = is_array($snapshot)
+            ? $this->extractCabinetNamesFromExternalDetails($snapshot)
             : [];
-
-        if ($cabinetNames === []) {
-            $snapshot = $application->external_inbound_snapshot;
-            if (is_array($snapshot)) {
-                $cabinetNames = $this->extractCabinetNamesFromExternalDetails($snapshot);
-            }
-        }
 
         return $this->cabinetNamesInclude($cabinetNames, $cabinetName);
     }
@@ -434,22 +339,7 @@ class ApplicationController extends Controller
         return false;
     }
 
-    /**
-     * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId
-     * @return array<string, mixed>|null
-     */
-    private function externalDetailsForApplication(Application $application, array $externalDetailsByRequestId): ?array
-    {
-        if ($application->external_source !== 'external_requests' || ! is_numeric($application->external_id)) {
-            return null;
-        }
-
-        $details = $externalDetailsByRequestId[(int) $application->external_id] ?? null;
-
-        return is_array($details) ? $details : null;
-    }
-
-    public function show(Request $request, Application $application, ExternalRequestDetailsFetcher $detailsFetcher)
+    public function show(Request $request, Application $application)
     {
         Log::info('applications.show request', [
             'method' => $request->method(),
@@ -464,13 +354,8 @@ class ApplicationController extends Controller
 
         $this->authorizeView($application);
         $application->load(['device.cabinet', 'device.hardwareModel', 'user']);
-        [$externalDetails, $externalError] = $this->resolveExternalDetailsForShow(
-            $application,
-            $detailsFetcher,
-            (string) $request->query('skip_external_fetch', '') === '1'
-        );
-
-        $cabinetIds = $this->resolveCabinetIdsForApplication($application, $externalDetails);
+        $snapshot = is_array($application->external_inbound_snapshot) ? $application->external_inbound_snapshot : null;
+        $cabinetIds = $this->resolveCabinetIdsForApplication($application, $snapshot);
         $cabinetDevicesById = [];
         $cabinetDevicesByName = [];
         $devices = collect();
@@ -525,27 +410,23 @@ class ApplicationController extends Controller
 
         $fallbackName = 'Внешняя заявка #'.($application->external_id ?: $application->id);
 
-        $computedName = $fallbackName;
-        if (is_array($externalDetails) && $application->external_source === 'external_requests' && is_numeric($application->external_id)) {
-            try {
-                $computedName = $this->buildExternalNameFromDetails($externalDetails, (int) $application->external_id) ?: $fallbackName;
-            } catch (\Throwable $e) {
-                $computedName = $fallbackName;
-            }
-        }
+        $title = $this->normalizeToString($snapshot['request_layout']['title'] ?? $snapshot['request_layout_title'] ?? null);
+        $computedName = $title !== '' ? mb_substr(trim($title), 0, 50) : ('Заявка #'.$application->id);
 
         $applicationPayload = [
             'id' => $application->id,
             'name' => $computedName,
-            'date' => $this->resolveApplicationDisplayDate($application, is_array($externalDetails) ? $externalDetails : null),
+            'date' => $this->resolveApplicationDisplayDate($application, $snapshot),
             'status' => $application->status,
             'status_label' => $application->statusLabel(),
             'id_users' => $application->id_users,
             'external_source' => $application->external_source,
             'external_id' => $application->external_id,
             'user_name' => $application->user?->full_name,
-            'external_details' => $externalDetails,
-            'external_error' => $externalError,
+            'external_details' => $snapshot,
+            'external_error' => null,
+            'file_url' => $application->file_path ? route('applications.file', $application->id) : null,
+            'file_name' => $application->file_name,
             'cabinet_devices_by_id' => $cabinetDevicesById,
             'cabinet_devices_by_name' => $cabinetDevicesByName,
             'id_devices' => $application->id_devices,
@@ -560,20 +441,10 @@ class ApplicationController extends Controller
             'attached_supplies' => $this->resolveAttachedSuppliesForApplication($application),
             'supplies' => $this->resolveSuppliesForApplicationByCabinet($cabinetIds),
             'compatible_supplies' => [],
-            'integration' => [
-                'inbound_requests_endpoint' => url('/api/integrations/external-requests'),
-                'inbound_status_endpoint' => url('/api/integrations/external-requests/status'),
-                'outbound_status_endpoint' => config('monitoring_requests.outgoing_status_url') ?: null,
-            ],
         ]);
     }
 
-    public function update(
-        Request $request,
-        Application $application,
-        ExternalRequestStatusNotifier $notifier,
-        ExternalRequestDetailsFetcher $detailsFetcher
-    ) {
+    public function update(Request $request, Application $application) {
         $this->authorizeView($application);
         $performedByLogin = (string) (auth()->user()->login ?? '');
 
@@ -585,7 +456,6 @@ class ApplicationController extends Controller
 
             return redirect()->route('applications.show', [
                 'application' => $application->id,
-                'skip_external_fetch' => 1,
             ])->with('success', 'Привязка устройства снята.');
         }
 
@@ -602,16 +472,9 @@ class ApplicationController extends Controller
                 ],
             ]);
 
-            $externalDetailsForLink = null;
-            if ($application->external_source === 'external_requests' && is_numeric($application->external_id)) {
-                try {
-                    $externalDetailsForLink = $detailsFetcher->fetchById((int) $application->external_id);
-                } catch (\Throwable) {
-                    $externalDetailsForLink = null;
-                }
-            }
+            $snapshot = is_array($application->external_inbound_snapshot) ? $application->external_inbound_snapshot : null;
+            $cabinetIds = $this->resolveCabinetIdsForApplication($application, $snapshot);
 
-            $cabinetIds = $this->resolveCabinetIdsForApplication($application, $externalDetailsForLink);
             if ($cabinetIds === []) {
                 return redirect()->back()->with(
                     'error',
@@ -632,21 +495,12 @@ class ApplicationController extends Controller
 
             return redirect()->route('applications.show', [
                 'application' => $application->id,
-                'skip_external_fetch' => 1,
             ])->with('success', 'Устройство привязано к заявке.');
         }
 
         if ($request->has('start_work')) {
             if ((string) $application->status !== 'new') {
                 return redirect()->back()->with('error', 'Взять в работу можно только заявку в статусе «Новая».');
-            }
-
-            if ($this->shouldNotifyExternalStatus($application)) {
-                try {
-                    $notifier->sendInProgress($application, $performedByLogin);
-                } catch (\Throwable $e) {
-                    return redirect()->back()->with('error', 'Не удалось отправить статус во внешнюю систему: '.$e->getMessage());
-                }
             }
 
             $application->update([
@@ -664,27 +518,16 @@ class ApplicationController extends Controller
                 'completion_comment' => ['nullable', 'string', 'max:2000'],
             ]);
             $commentText = trim((string) ($data['completion_comment'] ?? ''));
-            $commentForExternal = $commentText !== '' ? $commentText : null;
 
-            $shouldNotifyCompleted =
-                $this->shouldNotifyExternalStatus($application)
-                || ($application->return_to_work_reason !== null && is_numeric($application->external_id));
-
-            if ($shouldNotifyCompleted) {
-                try {
-                    $notifier->sendCompleted($application, $commentForExternal, $performedByLogin);
-                } catch (\Throwable $e) {
-                    return redirect()->back()->with('error', 'Не удалось отправить статус во внешнюю систему: '.$e->getMessage());
-                }
-            }
             $application->update([
                 'status' => 'completed',
-                'completion_comment' => $commentForExternal,
+                'completion_comment' => $commentText !== '' ? $commentText : null,
                 'return_to_work_reason' => null,
             ]);
 
             return redirect()->route('applications.index')->with('success', 'Заявка закрыта.');
         }
+
 
         if ($request->has('unlink_supply')) {
             if (! in_array((string) $application->status, Application::ACTIVE_WORK_STATUSES, true)) {
@@ -711,7 +554,6 @@ class ApplicationController extends Controller
 
             return redirect()->route('applications.show', [
                 'application' => $application->id,
-                'skip_external_fetch' => 1,
             ])->with('success', 'Расходный материал отвязан от заявки, остаток возвращён на склад.');
         }
 
@@ -796,7 +638,6 @@ class ApplicationController extends Controller
 
             return redirect()->route('applications.show', [
                 'application' => $application->id,
-                'skip_external_fetch' => 1,
             ])->with('success', 'Выбор утверждён, операции перемещения созданы.');
         }
 
@@ -814,72 +655,9 @@ class ApplicationController extends Controller
         );
     }
 
-    /**
-     * Детали внешней заявки: при skip_external_fetch отдаём последний успешный снимок из кэша,
-     * чтобы текст заявления не пропадал после сохранения комментария и других действий на странице.
-     *
-     * @return array{0: array<string, mixed>|null, 1: string|null}
-     */
-    private function resolveExternalDetailsForShow(
-        Application $application,
-        ExternalRequestDetailsFetcher $detailsFetcher,
-        bool $skipExternalFetch
-    ): array {
-        if ($application->external_source !== 'external_requests' || ! is_numeric($application->external_id)) {
-            return [null, null];
-        }
-
-        $externalId = (int) $application->external_id;
-        $cacheKey = "external_request_details:{$externalId}";
-
-        if ($skipExternalFetch) {
-            $cached = Cache::get($cacheKey);
-
-            return [is_array($cached) ? $cached : null, null];
-        }
-
-        try {
-            $externalDetails = $detailsFetcher->fetchById($externalId);
-            if (is_array($externalDetails)) {
-                Cache::put($cacheKey, $externalDetails, now()->addHours(3));
-            }
-
-            return [$externalDetails, null];
-        } catch (\Throwable $e) {
-            $cached = Cache::get($cacheKey);
-            if (is_array($cached)) {
-                return [$cached, null];
-            }
-
-            return [null, $e->getMessage()];
-        }
-    }
-
     private function authorizeView(Application $application): void
     {
         // Все авторизованные сотрудники видят и открывают любую заявку.
-    }
-
-    /**
-     * Инициатор: API сервера заявок (creator) или значение, сохранённое при входящем webhook.
-     *
-     * @param  array<string, mixed>|null  $externalDetails
-     */
-    private function resolveInitiatorLabel(Application $application, ?array $externalDetails): string
-    {
-        foreach (['creator', 'user_creator'] as $key) {
-            $fromDetails = ExternalRequestPersonLabel::fromDetails($externalDetails, $key);
-            if ($fromDetails !== '') {
-                return $fromDetails;
-            }
-        }
-
-        $stored = trim((string) ($application->external_initiator_name ?? ''));
-        if ($stored !== '') {
-            return $stored;
-        }
-
-        return '—';
     }
 
     /**
@@ -939,37 +717,6 @@ class ApplicationController extends Controller
     private function applyDisplayDateToFilter($query, string $dateTo): void
     {
         $query->whereRaw('DATE(COALESCE(applications.display_date, applications.created_at)) <= ?', [$dateTo]);
-    }
-
-    private function shouldNotifyExternalStatus(Application $application): bool
-    {
-        return $application->external_source === 'external_requests' && is_numeric($application->external_id);
-    }
-
-    private function buildExternalNameFromDetails(array $details, int $externalId): string
-    {
-        $request = is_array($details['request'] ?? null) ? $details['request'] : $details;
-
-        // Название заявки берём именно из `title`.
-        // По твоему примеру title лежит в: external_details.request_layout.title
-        // Дополнительно поддерживаем варианты, когда title может быть вложен иначе.
-        $title = $this->normalizeToString($request['title'] ?? null);
-
-        if ($title === '') {
-            $rootLayout = is_array($details['request_layout'] ?? null) ? $details['request_layout'] : [];
-            $title = $this->normalizeToString($rootLayout['title'] ?? null);
-        }
-
-        if ($title === '') {
-            $layout = is_array($request['request_layout'] ?? null) ? $request['request_layout'] : [];
-            $title = $this->normalizeToString($layout['title'] ?? null);
-        }
-
-        if ($title !== '') {
-            return mb_substr(trim($title), 0, 50);
-        }
-
-        return 'Внешняя заявка #'.$externalId;
     }
 
     /**

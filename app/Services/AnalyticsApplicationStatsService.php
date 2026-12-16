@@ -82,14 +82,13 @@ class AnalyticsApplicationStatsService
         $applications = $query->orderBy('id')->get();
 
         $userNamesByLogin = $this->userDisplayNamesByLogin();
-        $externalDetailsByRequestId = $this->loadExternalDetailsByRequestId($applications);
 
         $initiatorLabels = [];
         $matchedApps = [];
 
         foreach ($applications as $application) {
-            $externalDetails = $this->externalDetailsForApplication($application, $externalDetailsByRequestId);
-            $initiator = $this->presenter->initiatorLabel($application, $userNamesByLogin, $externalDetails);
+            $initiator = $this->presenter->initiatorLabel($application, $userNamesByLogin, null);
+
             if ($initiator !== '—') {
                 $initiatorLabels[$initiator] = $initiator;
             }

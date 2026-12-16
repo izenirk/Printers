@@ -10,11 +10,11 @@ use App\Http\Controllers\Api\ExternalRequestInboundController;
 use App\Http\Controllers\Api\ExternalRequestStatusController;
 use Illuminate\Support\Facades\Route;
 
-Route::post('/webhook/applications', [ApplicationWebhookController::class, 'store'])
-    ->name('api.webhook.applications.store');
-
-Route::post('/integrations/external-requests', [ExternalRequestInboundController::class, 'store'])
-    ->name('api.integrations.external-requests.store');
-
-Route::post('/integrations/external-requests/status', [ExternalRequestStatusController::class, 'store'])
-    ->name('api.integrations.external-requests.status');
+//Route::post('/webhook/applications', [ApplicationWebhookController::class, 'store'])
+//    ->name('api.webhook.applications.store');
+//
+//Route::post('/integrations/external-requests', [ExternalRequestInboundController::class, 'store'])
+//    ->name('api.integrations.external-requests.store');
+//
+//Route::post('/integrations/external-requests/status', [ExternalRequestStatusController::class, 'store'])
+//    ->name('api.integrations.external-requests.status');

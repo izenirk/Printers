@@ -68,6 +68,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/applications/create', SpaShellController::class)->name('applications.create');
     Route::post('/applications', [ApplicationController::class, 'store'])->name('applications.store');
     Route::get('/applications/{application}', SpaShellController::class)->name('applications.show');
+    Route::get('/applications/{application}/file', [ApplicationController::class, 'downloadFile'])->name('applications.file');
     Route::get('/devices', SpaShellController::class)->name('devices.index');
     Route::get('/devices/create', SpaShellController::class)->name('devices.create');
     Route::get('/devices/{device}/edit', SpaShellController::class)->name('devices.edit');

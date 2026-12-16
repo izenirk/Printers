@@ -14,7 +14,7 @@ class Application extends Model
         'status', 'completion_comment', 'return_to_work_reason', 'id_devices', 'id_users',
         'emp_description', 'date_report',
         'external_source', 'external_id', 'external_initiator_name', 'external_inbound_snapshot',
-        'display_date',
+        'display_date', 'file_path', 'file_name',
     ];
 
     protected function casts(): array

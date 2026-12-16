@@ -65,6 +65,9 @@ function refreshList() {
     <AppLayout title="Заявки">
         <div class="card">
             <h2>Заявки</h2>
+            <p>
+                <Link :href="r.applications.create" class="btn btn-primary">Создать заявку</Link>
+            </p>
             <form class="filters" @submit.prevent="applyFilters">
                 <div class="form-group">
                     <label>Фильтр: статус</label>

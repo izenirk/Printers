@@ -18,7 +18,6 @@ use App\Http\Controllers\TransferOperationController;
 use App\Http\Controllers\UserManagementController;
 use App\Models\Application;
 use App\Models\Device;
-use App\Services\ExternalMonitoring\ExternalRequestDetailsFetcher;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -126,6 +125,6 @@ final class SpaBootstrapController extends Controller
             return response()->json(['message' => 'Заявка не найдена.'], 404);
         }
 
-        return app(ApplicationController::class)->show($sub, $application, app(ExternalRequestDetailsFetcher::class));
+        return app(ApplicationController::class)->show($sub, $application);
     }
 }

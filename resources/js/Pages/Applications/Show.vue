@@ -1480,6 +1480,23 @@ const externalTableFields = computed(() => {
                     <pre>{{ JSON.stringify(application.external_details, null, 2) }}</pre>
                 </details>
             </div>
+            <div v-if="application.file_url" class="external-files">
+                <h4>Прикреплённый файл заявки</h4>
+                <div class="file-row">
+                    <div class="file-name">{{ application.file_name || 'Файл заявки' }}</div>
+                    <div class="file-actions">
+                        <a
+                            class="btn btn-secondary btn-sm"
+                            :href="application.file_url"
+                            target="_blank"
+                            rel="noopener"
+                        >
+                            Скачать
+                        </a>
+                    </div>
+                </div>
+            </div>
+
 
             <div v-if="attachedSuppliesRows.length" class="attached-supplies">
                 <h3>Прикреплённые расходники</h3>

@@ -6,23 +6,18 @@ use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
-    /**
-     * Run the migrations.
-     */
     public function up(): void
     {
         Schema::table('applications', function (Blueprint $table) {
-            //
+            $table->string('file_path')->nullable()->after('display_date');
+            $table->string('file_name')->nullable()->after('file_path');
         });
     }
 
-    /**
-     * Reverse the migrations.
-     */
     public function down(): void
     {
         Schema::table('applications', function (Blueprint $table) {
-            //
+            $table->dropColumn(['file_path', 'file_name']);
         });
     }
 };
