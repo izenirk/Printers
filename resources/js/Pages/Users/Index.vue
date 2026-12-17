@@ -4,9 +4,34 @@ import PaginationBar from '@/components/PaginationBar.vue';
 import SearchableSelect from '@/components/SearchableSelect.vue';
 import { clientToastError } from '@/lib/clientToast';
 import { USER_ROLE_FILTER_OPTIONS } from '@/lib/selectOptions.js';
-import { router } from '@inertiajs/vue3';
+import { router, useForm } from '@inertiajs/vue3';
 import { reactive, ref } from 'vue';
 import { r } from '@/routes';
+
+const showCreateForm = ref(false);
+
+const createForm = useForm({
+    last_name: '',
+    first_name: '',
+    middle_name: '',
+    login: '',
+    role: '0',
+    password: '',
+});
+
+const roleOptions = [
+    { value: '0', label: 'Сотрудник' },
+    { value: '1', label: 'Старший сотрудник' },
+];
+
+function submitCreate() {
+    createForm.post(r.users.store, {
+        onSuccess: () => {
+            createForm.reset();
+            showCreateForm.value = false;
+        },
+    });
+}
 
 const props = defineProps({
     users: Object,
@@ -66,6 +91,65 @@ function updateRole(user, event) {
     <AppLayout title="Пользователи">
         <div class="card">
             <h2>Управление пользователями</h2>
+            <p>
+                <button
+                    type="button"
+                    class="btn btn-primary"
+                    @click="showCreateForm = !showCreateForm"
+                >
+                    {{ showCreateForm ? 'Скрыть форму' : 'Добавить сотрудника' }}
+                </button>
+            </p>
+
+            <form
+                v-if="showCreateForm"
+                class="card"
+                style="margin-bottom: 1rem; background: #f8fafc"
+                @submit.prevent="submitCreate"
+            >
+                <h3 style="margin-top: 0">Новый сотрудник</h3>
+
+                <div class="filters" style="align-items: flex-start">
+                    <div class="form-group">
+                        <label>Фамилия *</label>
+                        <input v-model="createForm.last_name" type="text" required maxlength="255" />
+                        <p v-if="createForm.errors.last_name" class="form-field-error">{{ createForm.errors.last_name }}</p>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Имя *</label>
+                        <input v-model="createForm.first_name" type="text" required maxlength="255" />
+                        <p v-if="createForm.errors.first_name" class="form-field-error">{{ createForm.errors.first_name }}</p>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Отчество</label>
+                        <input v-model="createForm.middle_name" type="text" maxlength="255" />
+                        <p v-if="createForm.errors.middle_name" class="form-field-error">{{ createForm.errors.middle_name }}</p>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Логин *</label>
+                        <input v-model="createForm.login" type="text" required maxlength="255" placeholder="ivanov" />
+                        <p v-if="createForm.errors.login" class="form-field-error">{{ createForm.errors.login }}</p>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Роль *</label>
+                        <SearchableSelect
+                            v-model="createForm.role"
+                            :options="roleOptions"
+                            :allow-empty="false"
+                        />
+                        <p v-if="createForm.errors.role" class="form-field-error">{{ createForm.errors.role }}</p>
+                    </div>
+
+                </div>
+
+                <button type="submit" class="btn btn-primary" :disabled="createForm.processing">
+                    Сохранить сотрудника
+                </button>
+            </form>
             <p class="text-muted">В разделе доступно только изменение роли пользователя.</p>
             <form class="filters" @submit.prevent="applyFilters">
                 <div class="form-group">

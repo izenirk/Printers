@@ -38,10 +38,16 @@ class Device extends Model
         'monitoring_toner_last_ok_at' => 'datetime',
     ];
 
+    protected $hidden = [
+        'password',
+    ];
+
     public function scopeNotArchived($query)
     {
         return $query->whereNull('archived_at');
     }
+
+
 
     /**
      * Только устройства с непустым IP (после trim).

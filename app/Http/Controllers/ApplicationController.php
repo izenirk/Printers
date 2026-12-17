@@ -195,7 +195,7 @@ class ApplicationController extends Controller
             'id_devices' => ['nullable', 'integer', 'exists:devices,id'],
             'id_users' => ['nullable', 'integer', 'exists:users,id'],
             'date' => ['required', 'date'],
-            'file' => ['nullable', 'file', 'mimes:pdf,doc,docx,xls,xlsx,csv,jpg,jpeg,png', 'max:10240'],
+            'file' => ['nullable', 'file', 'mimes:pdf,doc,docx,xls,xlsx,csv,jpg,jpeg,png', 'max:256000'],
         ], [
             'work_type.required' => 'Выберите или укажите тип работ.',
             'description.required' => 'Заполните описание заявки.',
@@ -243,10 +243,11 @@ class ApplicationController extends Controller
             'file_name' => $fileName,
         ]);
 
-        return redirect()
-            ->route('applications.show', $application->id)
-            ->with('success', 'Заявка создана.')
-            ->setStatusCode(303);
+        return response()->json([
+            'redirect' => route('applications.show', $application->id),
+            'flash' => ['success' => 'Заявка создана.'],
+        ]);
+
     }
 
     public function downloadFile(Application $application)

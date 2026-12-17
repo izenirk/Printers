@@ -49,6 +49,7 @@ export const r = {
     },
     users: {
         index: '/users',
+        store: '/users',
         updateRole: (id) => `/users/${id}/role`,
     },
     reports: {

@@ -246,28 +246,6 @@ class AnalyticsApplicationStatsService
         ];
     }
 
-    /**
-     * @param  Collection<int, Application>  $applications
-     * @return array<int, array<string, mixed>|null>
-     */
-    private function loadExternalDetailsByRequestId(Collection $applications): array
-    {
-        $externalIds = $applications
-            ->filter(fn (Application $application) => $application->external_source === 'external_requests'
-                && is_numeric($application->external_id))
-            ->pluck('external_id')
-            ->map(fn ($id) => (int) $id)
-            ->filter(fn (int $id) => $id > 0)
-            ->unique()
-            ->values()
-            ->all();
-
-        if ($externalIds === []) {
-            return [];
-        }
-
-        return $this->detailsFetcher()->fetchManyByIds($externalIds);
-    }
 
     /**
      * @param  array<int, array<string, mixed>|null>  $externalDetailsByRequestId

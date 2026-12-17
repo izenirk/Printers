@@ -58,6 +58,7 @@ Route::get('/api/spa/bootstrap', SpaBootstrapController::class)->name('spa.boots
 
 Route::post('/', [LoginController::class, 'login']);
 Route::post('/logout', [LoginController::class, 'logout'])->name('logout');
+Route::post('/users', [UserManagementController::class, 'store'])->name('users.store');
 
 Route::get('/', SpaShellController::class)->name('login');
 
